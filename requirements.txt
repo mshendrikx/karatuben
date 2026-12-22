@@ -1,8 +1,8 @@
 Flask
 flask-sqlalchemy
 pymysql
-yt-dlp
-pytubefix
+yt-dlp>=2025.05.22
+bgutil-ytdlp-pot-provider==2.0.2
 psutil
 python-dotenv
 pika

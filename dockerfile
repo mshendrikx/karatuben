@@ -1,9 +1,19 @@
-# Base image: Use a lightweight Python 3 image
-FROM python:3.11-bullseye
+FROM node:22-bookworm-slim AS pot-provider
+WORKDIR /opt/bgutil-ytdlp-pot-provider
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+    && git clone --depth 1 --branch 2.0.2 https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git . \
+    && cd server && npm ci && npx tsc
+
+FROM python:3.11-slim-bookworm
 
 RUN apt-get update && apt-get upgrade -y
 
 RUN apt-get install -y ffmpeg
+
+# The provider serves PO tokens locally to yt-dlp inside this container.
+COPY --from=pot-provider /usr/local/bin/node /usr/local/bin/node
+COPY --from=pot-provider /usr/local/lib/node_modules /usr/local/lib/node_modules
+COPY --from=pot-provider /opt/bgutil-ytdlp-pot-provider/server /opt/bgutil-ytdlp-pot-provider/server
 
 # Set working directory
 WORKDIR /app
@@ -21,5 +31,4 @@ COPY . .
 EXPOSE 5001
 
 # Specify the command to run when the container starts
-CMD ["python3", "app.py"]  
-# Replace "app.py" with your main script
+CMD ["/app/start.sh"]
