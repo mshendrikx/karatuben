@@ -1,6 +1,7 @@
 # Project specific ignores
 build.sh
 test*
+.vscode
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

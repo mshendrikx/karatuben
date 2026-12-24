@@ -31,5 +31,6 @@ Treat the cookie file like a password: keep it out of source control, restrict a
 
 The worker claims one due row at a time with a database row lock. Failures are stored in the row and retried with capped exponential backoff; invalid IDs and exhausted attempts are marked `failed`. Set `MAX_ATTEMPTS`, `RETRY_BASE_SECONDS`, and `TIME_SLEEP` to tune retries and polling.
 
+The worker rotates `karatuben.log` at midnight and retains three daily log backups.
 
 Rows with `downloaded = 0` are eligible for processing. A `processing` claim older than one hour is recovered after a worker crash. New queue rows should set `downloaded=0` and provide a safe YouTube ID matching `[A-Za-z0-9_-]{1,100}`. The worker creates its inbox, output, and log directories on startup.

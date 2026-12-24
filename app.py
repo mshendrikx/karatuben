@@ -3,17 +3,20 @@ import os
 import re
 import subprocess
 import time
-from datetime import datetime, timedelta
-from pathlib import Path
-
+import requests
 import dotenv
+import yt_dlp
+
+from datetime import datetime, timedelta
+from logging.handlers import TimedRotatingFileHandler
+from pathlib import Path
 from flask import Flask
 from flask_sqlalchemy import SQLAlchemy
 from sqlalchemy import or_
-import yt_dlp
 
 dotenv.load_dotenv()
 
+KARATUBEVPN_API_URL = os.getenv("KARATUBEVPN_API_URL", "http://127.0.0.1:8000")
 INBOX = Path(os.getenv("DOWNLOAD_FOLDER", "/app/downloads")).resolve()
 OUTPUT = Path(os.getenv("OUTPUT_FOLDER", "/app/songs")).resolve()
 LOG_DIR = Path(os.getenv("LOG_FOLDER", "/app/logs")).resolve()
@@ -31,7 +34,13 @@ logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     handlers=[
-        logging.FileHandler(LOG_DIR / "karatuben.log"),
+        TimedRotatingFileHandler(
+            LOG_DIR / "karatuben.log",
+            when="midnight",
+            interval=1,
+            backupCount=3,
+            encoding="utf-8",
+        ),
         logging.StreamHandler(),
     ],
 )
@@ -68,7 +77,54 @@ app.config["SQLALCHEMY_DATABASE_URI"] = (
     f"mysql+pymysql://{db_user}:{db_pass}@{db_host}:{db_port}/{db_name}"
 )
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = {
+    "connect_args": {"connect_timeout": 10, "read_timeout": 30, "write_timeout": 30}
+}
 db.init_app(app)
+
+
+def restart_karatubenvpn(timeout=120):
+
+    base_url = os.environ["KARATUBEVPN_API_URL"].rstrip("/")
+
+    # Stop VPN
+    response = requests.put(
+        f"{base_url}/v1/vpn/status",
+        json={"status": "stopped"},
+        timeout=15
+    )
+    response.raise_for_status()
+
+    # Start VPN
+    response = requests.put(
+        f"{base_url}/v1/vpn/status",
+        json={"status": "running"},
+        timeout=15
+    )
+    response.raise_for_status()
+
+    # Wait for VPN connection
+    deadline = time.monotonic() + timeout
+
+    while time.monotonic() < deadline:
+        try:
+            response = requests.get(
+                f"{base_url}/v1/vpn/status",
+                timeout=10
+            )
+            response.raise_for_status()
+
+            status = response.json()
+
+            if status.get("status") == "running":
+                return True
+
+        except requests.RequestException:
+            pass
+
+        time.sleep(2)
+
+    raise TimeoutError("Karatube VPN did not reconnect within the timeout.")
 
 
 def download_media(song_id: str) -> Path:
@@ -121,23 +177,36 @@ def download_media(song_id: str) -> Path:
 
     logger.info("Starting YouTube download for %s", song_id)
     ydl_options["progress_hooks"] = [report_progress]
-    with yt_dlp.YoutubeDL(ydl_options) as ydl:
-        info = ydl.extract_info(source_url, download=True)
-        candidates = []
-        for value in (info.get("filepath"), info.get("_filename"), ydl.prepare_filename(info)):
-            if value:
-                path = Path(value)
-                candidates.extend((path, path.with_suffix(".mp4")))
-        for candidate in candidates:
-            candidate = candidate.resolve()
-            if candidate.parent == INBOX and candidate.is_file() and candidate.stat().st_size:
-                logger.info(
-                    "Download complete for %s: %s (%d bytes)",
-                    song_id,
-                    candidate.name,
-                    candidate.stat().st_size,
-                )
-                return candidate
+    try:
+        with yt_dlp.YoutubeDL(ydl_options) as ydl:
+            info = ydl.extract_info(source_url, download=True)
+            candidates = []
+            for value in (info.get("filepath"), info.get("_filename"), ydl.prepare_filename(info)):
+                if value:
+                    path = Path(value)
+                    candidates.extend((path, path.with_suffix(".mp4")))
+            for candidate in candidates:
+                candidate = candidate.resolve()
+                if candidate.parent == INBOX and candidate.is_file() and candidate.stat().st_size:
+                    logger.info(
+                        "Download complete for %s: %s (%d bytes)",
+                        song_id,
+                        candidate.name,
+                        candidate.stat().st_size,
+                    )
+                    return candidate
+    except Exception:
+        logger.exception("YouTube download failed for %s; restarting Karatubenvpn", song_id)
+        try:
+            restart_karatubenvpn()
+            logger.info("Karatubenvpn restart completed after YouTube download failure for %s", song_id)
+        except Exception as restart_error:
+            logger.error(
+                "Karatubenvpn restart failed after YouTube download failure for %s: %s",
+                song_id,
+                restart_error,
+            )
+        raise
     raise FileNotFoundError(f"yt-dlp produced no media file for {song_id}")
 
 
@@ -214,8 +283,10 @@ def record_failure(song_id: str, attempts: int, error: Exception) -> None:
 
 
 def process_one() -> bool:
+    logger.debug("Checking database for a due song")
     claimed = claim_one()
     if claimed is None:
+        logger.info("No due songs in the queue; checking again in %s seconds", POLL_SECONDS)
         return False
     song_id, name, artist, attempts = claimed
     try:
