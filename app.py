@@ -84,46 +84,50 @@ db.init_app(app)
 
 
 def restart_karatubenvpn(timeout=120):
-
     base_url = os.environ["KARATUBEVPN_API_URL"].rstrip("/")
+    status_url = f"{base_url}/v1/vpn/status"
+    username = os.getenv("GLUETUN_API_USER")
+    password = os.getenv("GLUETUN_API_PASSWORD")
+    if (username is None) != (password is None):
+        raise RuntimeError("Set both GLUETUN_API_USER and GLUETUN_API_PASSWORD")
+    auth = (username, password) if username is not None else None
+    logger.info("Starting Karatubenvpn restart; waiting up to %s seconds for running status", timeout)
 
-    # Stop VPN
-    response = requests.put(
-        f"{base_url}/v1/vpn/status",
-        json={"status": "stopped"},
-        timeout=15
-    )
-    response.raise_for_status()
+    try:
+        logger.info("Requesting Karatubenvpn stop")
+        response = requests.put(status_url, json={"status": "stopped"}, auth=auth, timeout=15)
+        response.raise_for_status()
+        logger.info("Karatubenvpn stop request accepted (HTTP %s)", response.status_code)
 
-    # Start VPN
-    response = requests.put(
-        f"{base_url}/v1/vpn/status",
-        json={"status": "running"},
-        timeout=15
-    )
-    response.raise_for_status()
+        logger.info("Requesting Karatubenvpn start")
+        response = requests.put(status_url, json={"status": "running"}, auth=auth, timeout=15)
+        response.raise_for_status()
+        logger.info("Karatubenvpn start request accepted (HTTP %s)", response.status_code)
+    except requests.RequestException:
+        logger.exception("Karatubenvpn restart request failed")
+        raise
 
-    # Wait for VPN connection
     deadline = time.monotonic() + timeout
+    attempt = 0
 
     while time.monotonic() < deadline:
+        attempt += 1
         try:
-            response = requests.get(
-                f"{base_url}/v1/vpn/status",
-                timeout=10
-            )
+            response = requests.get(status_url, auth=auth, timeout=10)
             response.raise_for_status()
-
-            status = response.json()
-
-            if status.get("status") == "running":
+            vpn_status = response.json().get("status")
+            logger.info("Karatubenvpn status check %d: %s", attempt, vpn_status)
+            if vpn_status == "running":
+                logger.info("Karatubenvpn restart completed successfully")
                 return True
-
         except requests.RequestException:
-            pass
+            logger.warning("Karatubenvpn status check %d failed", attempt, exc_info=True)
+        except (ValueError, AttributeError):
+            logger.warning("Karatubenvpn status check %d returned invalid JSON", attempt, exc_info=True)
 
         time.sleep(2)
 
+    logger.error("Karatubenvpn did not report running within %s seconds", timeout)
     raise TimeoutError("Karatube VPN did not reconnect within the timeout.")
 
 
@@ -177,36 +181,46 @@ def download_media(song_id: str) -> Path:
 
     logger.info("Starting YouTube download for %s", song_id)
     ydl_options["progress_hooks"] = [report_progress]
-    try:
-        with yt_dlp.YoutubeDL(ydl_options) as ydl:
-            info = ydl.extract_info(source_url, download=True)
-            candidates = []
-            for value in (info.get("filepath"), info.get("_filename"), ydl.prepare_filename(info)):
-                if value:
-                    path = Path(value)
-                    candidates.extend((path, path.with_suffix(".mp4")))
-            for candidate in candidates:
-                candidate = candidate.resolve()
-                if candidate.parent == INBOX and candidate.is_file() and candidate.stat().st_size:
-                    logger.info(
-                        "Download complete for %s: %s (%d bytes)",
-                        song_id,
-                        candidate.name,
-                        candidate.stat().st_size,
-                    )
-                    return candidate
-    except Exception:
-        logger.exception("YouTube download failed for %s; restarting Karatubenvpn", song_id)
+    for attempt in range(2):
+        last_progress_percent = -10
         try:
-            restart_karatubenvpn()
-            logger.info("Karatubenvpn restart completed after YouTube download failure for %s", song_id)
-        except Exception as restart_error:
-            logger.error(
-                "Karatubenvpn restart failed after YouTube download failure for %s: %s",
-                song_id,
-                restart_error,
-            )
-        raise
+            with yt_dlp.YoutubeDL(ydl_options) as ydl:
+                info = ydl.extract_info(source_url, download=True)
+                candidates = []
+                for value in (info.get("filepath"), info.get("_filename"), ydl.prepare_filename(info)):
+                    if value:
+                        path = Path(value)
+                        candidates.extend((path, path.with_suffix(".mp4")))
+                for candidate in candidates:
+                    candidate = candidate.resolve()
+                    if candidate.parent == INBOX and candidate.is_file() and candidate.stat().st_size:
+                        logger.info(
+                            "Download complete for %s: %s (%d bytes)",
+                            song_id,
+                            candidate.name,
+                            candidate.stat().st_size,
+                        )
+                        return candidate
+        except Exception:
+            if attempt:
+                logger.exception("YouTube download still failed after Karatubenvpn restart for %s", song_id)
+                raise
+
+            logger.exception("YouTube download failed for %s; restarting Karatubenvpn", song_id)
+            restart_succeeded = True
+            try:
+                restart_karatubenvpn()
+                logger.info("Karatubenvpn restart completed after YouTube download failure for %s", song_id)
+            except Exception as restart_error:
+                restart_succeeded = False
+                logger.error(
+                    "Karatubenvpn restart failed after YouTube download failure for %s: %s",
+                    song_id,
+                    restart_error,
+                )
+            if not restart_succeeded:
+                raise
+            logger.info("Retrying YouTube download once after Karatubenvpn restart for %s", song_id)
     raise FileNotFoundError(f"yt-dlp produced no media file for {song_id}")
 
 
@@ -286,7 +300,7 @@ def process_one() -> bool:
     logger.debug("Checking database for a due song")
     claimed = claim_one()
     if claimed is None:
-        logger.info("No due songs in the queue; checking again in %s seconds", POLL_SECONDS)
+#        logger.info("No due songs in the queue; checking again in %s seconds", POLL_SECONDS)
         return False
     song_id, name, artist, attempts = claimed
     try:
@@ -311,6 +325,7 @@ def process_one() -> bool:
 
 
 def run_worker() -> None:
+    restart_karatubenvpn()
     logger.info(
         "Worker started (poll=%ss, max_attempts=%s, inbox=%s, output=%s)",
         POLL_SECONDS,
