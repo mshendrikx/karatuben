@@ -227,9 +227,18 @@ def download_media(song_id: str) -> Path:
 def normalize_media(source: Path, destination: Path) -> None:
     logger.info("Normalizing %s to %s", source.name, destination.name)
     temporary = destination.with_name(f".{destination.stem}.partial{destination.suffix}")
+#    command = [
+#        "ffmpeg-normalize", str(source), "-c:a", "aac", "-b:a", "256k",
+#        "-nt", "ebu", "-t", TARGET_LUFS, "-o", str(temporary),
+#    ]
     command = [
-        "ffmpeg-normalize", str(source), "-c:a", "aac", "-b:a", "256k",
-        "-nt", "ebu", "-t", TARGET_LUFS, "-o", str(temporary),
+        "ffmpeg-normalize", str(source),
+        "-nt", "ebu",
+        "-t", TARGET_LUFS,
+        "-tp", "-1.5",
+        "-c:a", "aac",
+        "-b:a", "256k",
+        "-o", str(temporary),
     ]
     try:
         subprocess.run(command, check=True, capture_output=True, text=True, timeout=3600)
